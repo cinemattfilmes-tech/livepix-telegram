@@ -100,23 +100,38 @@ def livepix(method, path, data=None):
 
 
 def register_webhook():
+    """Cadastra o webhook na LivePix. Devolve True quando esta tudo certo."""
     if not PUBLIC_URL:
         log("AVISO: sem PUBLIC_URL/RENDER_EXTERNAL_URL, webhook nao cadastrado.")
-        return
+        return True
     url = f"{PUBLIC_URL}/webhook/{SECRET}"
     status, body = livepix("GET", "/webhooks")
     if status != 200:
         log(f"Erro ao listar webhooks ({status}): {body}")
-        return
+        return False
     existing = body.get("data", [])
     if any(w.get("url") == url for w in existing):
         log("Webhook ja cadastrado na LivePix. Tudo certo.")
-        return
+        return True
     status, body = livepix("POST", "/webhooks", {"url": url})
     if status in (200, 201):
         log("Webhook cadastrado na LivePix:", body)
-    else:
-        log(f"Erro ao cadastrar webhook ({status}): {body}")
+        return True
+    log(f"Erro ao cadastrar webhook ({status}): {body}")
+    return False
+
+
+def keep_trying_webhook():
+    wait = 30
+    for _ in range(20):  # tenta por umas 2-3 horas, esperando cada vez mais
+        try:
+            if register_webhook():
+                return
+        except Exception as e:
+            log("ERRO no cadastro do webhook:", e)
+        log(f"Tentando cadastrar o webhook de novo em {wait}s...")
+        time.sleep(wait)
+        wait = min(wait * 2, 900)
 
 
 # ---------------- Telegram ----------------
@@ -132,20 +147,25 @@ def telegram(text):
         raise RuntimeError(f"Telegram recusou ({status}): {body}")
 
 
-def show_chat_ids():
-    """Se o TELEGRAM_CHAT_ID nao foi configurado, mostra no log quem falou com o bot."""
-    status, body = http("GET", f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates")
-    chats = {}
-    for u in body.get("result", []):
-        msg = u.get("message") or u.get("channel_post") or {}
-        chat = msg.get("chat")
-        if chat:
-            chats[chat["id"]] = chat.get("first_name") or chat.get("title") or chat.get("username")
-    if chats:
-        for cid, name in chats.items():
-            log(f"CHAT ENCONTRADO -> TELEGRAM_CHAT_ID={cid}  ({name})")
-    else:
-        log("Nenhum chat encontrado. Mande um 'oi' pro seu bot no Telegram e reinicie.")
+def wait_for_chat():
+    """Sem TELEGRAM_CHAT_ID: espera alguem mandar mensagem pro bot e usa esse chat."""
+    global TG_CHAT
+    while not TG_CHAT:
+        status, body = http("GET", f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?timeout=25", timeout=35)
+        for u in body.get("result", []):
+            msg = u.get("message") or u.get("channel_post") or {}
+            chat = msg.get("chat")
+            if chat:
+                TG_CHAT = str(chat["id"])
+                name = chat.get("first_name") or chat.get("title") or chat.get("username")
+                log(f"CHAT ENCONTRADO -> TELEGRAM_CHAT_ID={TG_CHAT}  ({name})")
+                telegram("👋 Pronto! Vou te avisar aqui toda vez que chegar um Pix na LivePix.")
+                return
+        if status != 200:
+            log(f"Telegram recusou getUpdates ({status}): {body}")
+            time.sleep(10)
+        else:
+            log("Esperando voce mandar um 'oi' pro bot no Telegram...")
 
 
 # ---------------- Logica do aviso ----------------
@@ -289,11 +309,8 @@ def startup():
         log("FALTANDO variaveis:", ", ".join(missing))
         return
     if not TG_CHAT:
-        show_chat_ids()
-    try:
-        register_webhook()
-    except Exception as e:
-        log("ERRO no cadastro do webhook:", e)
+        threading.Thread(target=wait_for_chat, daemon=True).start()
+    keep_trying_webhook()
 
 
 if __name__ == "__main__":
