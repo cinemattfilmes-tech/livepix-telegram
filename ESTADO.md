@@ -1,7 +1,8 @@
 # Aviso de Pix LivePix → Telegram
 
 ## O que é
-Um servidor pequeno (Python, sem bibliotecas extras) no Render. A LivePix chama
+Um servidor pequeno (Python, sem bibliotecas extras) no Render. **Principal:** a cada 3 segundos ele
+pergunta à LivePix se chegou Pix novo (mensagens e pagamentos) e avisa no Telegram. **Extra:** a LivePix também pode chamar
 `/webhook/<WEBHOOK_SECRET>` quando chega um Pix. O servidor busca o nome, o valor e a mensagem
 na API da LivePix e manda tudo no Telegram na mesma hora.
 
@@ -33,6 +34,7 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 - [x] Código escrito e testado no PC (12/12/2026)
 - [x] Repositório no GitHub: https://github.com/cinemattfilmes-tech/livepix-telegram
 - [x] Serviço criado no Render (12/12/2026)
-- [ ] Variáveis secretas colocadas no Render
+- [x] Variáveis secretas colocadas no Render (TELEGRAM_CHAT_ID=8441312863 do chat CINEMATT)
+- [x] Troquei pra consulta a cada 3s, porque a LivePix devolve 429 ao cadastrar webhook (limite 10/hora). WEBHOOK_ID=manual no Render faz o servidor não tentar cadastrar. Script `registrar_webhook.py` cadastra do PC se quiser
 - [ ] Webhook cadastrado e Pix de teste
 - [ ] UptimeRobot configurado

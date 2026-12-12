@@ -29,9 +29,10 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 SECRET = os.environ.get("WEBHOOK_SECRET", "")
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
+TG_API = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
 
-API = "https://api.livepix.gg/v2"
-TOKEN_URL = "https://oauth.livepix.gg/oauth2/token"
+API = os.environ.get("LIVEPIX_API", "https://api.livepix.gg/v2")
+TOKEN_URL = os.environ.get("LIVEPIX_TOKEN_URL", "https://oauth.livepix.gg/oauth2/token")
 SCOPES = "webhooks messages:read payments:read"
 
 
@@ -144,7 +145,7 @@ def keep_trying_webhook():
 # ---------------- Telegram ----------------
 
 def telegram(text):
-    status, body = http("POST", f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", {
+    status, body = http("POST", f"{TG_API}/bot{TG_TOKEN}/sendMessage", {
         "chat_id": TG_CHAT,
         "text": text,
         "parse_mode": "HTML",
@@ -158,7 +159,7 @@ def wait_for_chat():
     """Sem TELEGRAM_CHAT_ID: espera alguem mandar mensagem pro bot e usa esse chat."""
     global TG_CHAT
     while not TG_CHAT:
-        status, body = http("GET", f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates?timeout=25", timeout=35)
+        status, body = http("GET", f"{TG_API}/bot{TG_TOKEN}/getUpdates?timeout=25", timeout=35)
         for u in body.get("result", []):
             msg = u.get("message") or u.get("channel_post") or {}
             chat = msg.get("chat")
@@ -182,53 +183,175 @@ def money(cents, currency="BRL"):
     return f"R$ {value}" if currency == "BRL" else f"{value} {currency}"
 
 
-_seen = {}  # referencia -> horario (evita avisar 2x o mesmo Pix)
+_seen = {}  # chave -> horario (evita avisar 2x o mesmo Pix)
 _seen_lock = threading.Lock()
+_recent_msgs = []  # (valor, horario) das mensagens avisadas, pra casar com o pagamento
 
 
-def already_handled(key):
+def keys_of(info):
+    return [f"{k}:{info[k]}" for k in ("reference", "proof", "id") if info.get(k)]
+
+
+def claim(keys):
+    """Marca as chaves como avisadas. Devolve False se alguma ja tinha sido avisada."""
     with _seen_lock:
         now = time.time()
         for k in [k for k, t in _seen.items() if now - t > 86400]:
             del _seen[k]
-        if key in _seen:
-            return True
-        _seen[key] = now
-        return False
+        if any(k in _seen for k in keys):
+            return False
+        for k in keys:
+            _seen[k] = now
+        return True
 
 
-def forget(key):
+def is_seen(keys):
     with _seen_lock:
-        _seen.pop(key, None)
+        return any(k in _seen for k in keys)
 
+
+def forget(keys):
+    with _seen_lock:
+        for k in keys:
+            _seen.pop(k, None)
+
+
+def created_ts(info):
+    raw = info.get("createdAt")
+    if not raw:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def announce(info, keys, origem):
+    """Manda o aviso no Telegram (se ainda nao foi mandado)."""
+    if not claim(keys):
+        return False
+    try:
+        if info:
+            text = f"💸 <b>Pix recebido!</b>\n<b>{money(info.get('amount'), info.get('currency', 'BRL'))}</b>"
+            if info.get("username"):
+                text += f" de <b>{html.escape(info['username'])}</b>"
+            if info.get("message"):
+                text += f"\n\n💬 {html.escape(info['message'])}"
+            if info.get("message") is not None or info.get("username"):
+                _recent_msgs.append((info.get("amount"), created_ts(info) or time.time()))
+                del _recent_msgs[:-50]
+        else:
+            text = "💸 <b>Pix recebido na LivePix!</b>\n(não consegui buscar os detalhes agora, veja no painel)"
+        telegram(text)
+        log(f"Aviso enviado ({origem}) {keys}")
+        return True
+    except Exception:
+        forget(keys)  # Telegram falhou: tenta de novo na proxima
+        raise
+
+
+def looks_like_announced_message(pay):
+    """Pagamento com mesmo valor e mesmo horario (10s) de uma mensagem ja avisada."""
+    t = created_ts(pay)
+    for amount, mt in _recent_msgs:
+        if amount == pay.get("amount") and t is not None and abs(t - mt) <= 10:
+            return True
+    return False
+
+
+# ---------------- Consulta a cada poucos segundos ----------------
+
+POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
+GRACE = 180  # ao ligar, avisa Pix dos ultimos 3 min (caso tenha chegado com o servidor dormindo)
+
+
+def list_recent(path):
+    st, body = livepix("GET", f"{path}?limit=5")
+    if st == 429:
+        wait = int(((body.get("_limite") or {}).get("Retry-After")) or 30)
+        log(f"LivePix pediu pra ir mais devagar em {path}; esperando {wait}s")
+        time.sleep(wait)
+        return None
+    if st != 200:
+        raise RuntimeError(f"{path} respondeu {st}: {body}")
+    return body.get("data") or []
+
+
+def poll_loop():
+    first = True
+    pending = {}  # pagamento sem mensagem -> quando foi visto (espera 4s pela mensagem)
+    last_error = None
+    while True:
+        try:
+            msgs = list_recent("/messages")
+            if msgs is None:
+                continue
+            pays = list_recent("/payments")
+            if pays is None:
+                continue
+            now = time.time()
+            if first:
+                log(f"Consulta funcionando: {len(msgs)} mensagens e {len(pays)} pagamentos recentes."
+                    f" Campos: {sorted((msgs or pays or [{}])[0].keys())}")
+
+            for m in sorted(msgs, key=lambda x: created_ts(x) or 0):
+                k = keys_of(m)
+                if not k or is_seen(k):
+                    continue
+                age = now - (created_ts(m) or 0)
+                if first and age > GRACE:
+                    claim(k)  # antigo: so marca, nao avisa
+                    continue
+                announce(m, k, "consulta")
+
+            for p in sorted(pays, key=lambda x: created_ts(x) or 0):
+                k = keys_of(p)
+                if not k:
+                    continue
+                pid = k[0]
+                if is_seen(k) or looks_like_announced_message(p):
+                    if not is_seen(k):
+                        claim(k)
+                    pending.pop(pid, None)
+                    continue
+                age = now - (created_ts(p) or 0)
+                if first and age > GRACE:
+                    claim(k)
+                    continue
+                seen_at = pending.setdefault(pid, now)
+                if now - seen_at >= 4:  # nenhuma mensagem apareceu: Pix sem mensagem
+                    pending.pop(pid, None)
+                    announce(p, k, "consulta")
+
+            first = False
+            last_error = None
+        except Exception as e:
+            if str(e) != last_error:
+                log("ERRO na consulta:", e)
+                last_error = str(e)
+            time.sleep(10)
+        time.sleep(POLL_SECONDS)
+
+
+# ---------------- Webhook (se um dia for cadastrado) ----------------
 
 def handle_event(evt):
     res = evt.get("resource") or {}
     rtype, rid, ref = res.get("type"), res.get("id"), res.get("reference")
-    key = ref or rid
 
     if rtype in ("message", "payment"):
-        if already_handled(key):
-            log(f"Ja avisado ({rtype} {key}), ignorando duplicata.")
+        base = [f"reference:{ref}"] if ref else [f"id:{rid}"]
+        if is_seen(base):
+            log(f"Ja avisado ({rtype} {rid}), ignorando duplicata.")
             return
         try:
             info = fetch_details(rtype, rid, ref)
         except Exception as e:  # API da LivePix fora? avisa mesmo assim, sem detalhes
             log("Nao consegui buscar detalhes:", e)
             info = None
-        try:
-            if info:
-                name = html.escape(info.get("username") or "Alguém")
-                text = f"💸 <b>Pix recebido!</b>\n<b>{money(info.get('amount'), info.get('currency', 'BRL'))}</b> de <b>{name}</b>"
-                if info.get("message"):
-                    text += f"\n\n💬 {html.escape(info['message'])}"
-            else:
-                text = "💸 <b>Pix recebido na LivePix!</b>\n(não consegui buscar os detalhes agora, veja no painel)"
-            telegram(text)
-            log(f"Aviso enviado ({rtype} {key}).")
-        except Exception:
-            forget(key)  # Telegram falhou: deixa a LivePix tentar de novo
-            raise
+        keys = list(dict.fromkeys(base + (keys_of(info) if info else [])))
+        announce(info, keys, f"webhook {rtype}")
 
     elif rtype == "subscription":
         word = "Nova assinatura" if evt.get("event") == "new" else "Assinatura cancelada"
@@ -317,6 +440,7 @@ def startup():
         return
     if not TG_CHAT:
         threading.Thread(target=wait_for_chat, daemon=True).start()
+    threading.Thread(target=poll_loop, daemon=True).start()
     keep_trying_webhook()
 
 
