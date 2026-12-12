@@ -61,9 +61,13 @@ def http(method, url, data=None, headers=None, form=False, timeout=10):
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
-            return e.code, json.loads(raw)
+            data = json.loads(raw)
         except Exception:
-            return e.code, {"raw": raw.decode(errors="replace")}
+            data = {"raw": raw.decode(errors="replace")}
+        if e.code == 429 and isinstance(data, dict):
+            data["_limite"] = {k: e.headers.get(k) for k in
+                               ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After")}
+        return e.code, data
 
 
 # ---------------- LivePix ----------------
@@ -104,18 +108,21 @@ def register_webhook():
     if not PUBLIC_URL:
         log("AVISO: sem PUBLIC_URL/RENDER_EXTERNAL_URL, webhook nao cadastrado.")
         return True
+    if os.environ.get("WEBHOOK_ID"):
+        log("Webhook ja cadastrado (WEBHOOK_ID configurado). Tudo certo.")
+        return True
     url = f"{PUBLIC_URL}/webhook/{SECRET}"
     status, body = livepix("GET", "/webhooks")
-    if status != 200:
-        log(f"Erro ao listar webhooks ({status}): {body}")
-        return False
-    existing = body.get("data", [])
-    if any(w.get("url") == url for w in existing):
-        log("Webhook ja cadastrado na LivePix. Tudo certo.")
-        return True
+    if status == 200:
+        if any(w.get("url") == url for w in body.get("data", [])):
+            log("Webhook ja cadastrado na LivePix. Tudo certo.")
+            return True
+    else:
+        log(f"Nao consegui listar webhooks ({status}): {body} -> tentando cadastrar direto")
     status, body = livepix("POST", "/webhooks", {"url": url})
     if status in (200, 201):
-        log("Webhook cadastrado na LivePix:", body)
+        log("Webhook cadastrado na LivePix:", body,
+            "-> coloque WEBHOOK_ID =", (body.get("data") or {}).get("id"), "nas variaveis do Render")
         return True
     log(f"Erro ao cadastrar webhook ({status}): {body}")
     return False
