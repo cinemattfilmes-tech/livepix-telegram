@@ -6,7 +6,7 @@ Um servidor pequeno (Python, sem bibliotecas extras) no Render. A LivePix chama
 na API da LivePix e manda tudo no Telegram na mesma hora.
 
 ## Onde fica
-- Render: workspace **LIVEPIX**, serviço `livepix-telegram`, região Virginia (mais perto do Brasil)
+- Render: workspace **LIVEPIX**, serviço `livepix-telegram`, região Virginia (mais perto do Brasil) — https://livepix-telegram.onrender.com
 - Código: `bot.py`
 - UptimeRobot: ping em `https://<url-do-render>/` a cada 5 min, pra ele não dormir
 
@@ -31,7 +31,8 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 
 ## Onde parou
 - [x] Código escrito e testado no PC (12/12/2026)
-- [ ] Repositório no GitHub
-- [ ] Serviço no Render + variáveis
+- [x] Repositório no GitHub: https://github.com/cinemattfilmes-tech/livepix-telegram
+- [x] Serviço criado no Render (12/12/2026)
+- [ ] Variáveis secretas colocadas no Render
 - [ ] Webhook cadastrado e Pix de teste
 - [ ] UptimeRobot configurado
