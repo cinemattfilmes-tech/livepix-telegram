@@ -36,5 +36,5 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 - [x] Serviço criado no Render (12/12/2026)
 - [x] Variáveis secretas colocadas no Render (TELEGRAM_CHAT_ID=8441312863 do chat CINEMATT)
 - [x] Troquei pra consulta a cada 3s, porque a LivePix devolve 429 ao cadastrar webhook (limite 10/hora). WEBHOOK_ID=manual no Render faz o servidor não tentar cadastrar. Script `registrar_webhook.py` cadastra do PC se quiser
-- [ ] Webhook cadastrado e Pix de teste
+- [x] Pix de teste real em 12/12/2026: aviso chegou na hora, sem duplicar (webhook continua não cadastrado; não precisa)
 - [ ] UptimeRobot configurado
