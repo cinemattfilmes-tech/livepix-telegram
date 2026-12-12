@@ -1,0 +1,302 @@
+"""
+Aviso de Pix da LivePix no Telegram.
+
+A LivePix chama POST /webhook/<WEBHOOK_SECRET> quando chega um pagamento.
+O servidor busca os detalhes na API da LivePix e manda a mensagem no Telegram.
+
+Variaveis de ambiente (configuradas no Render, nunca no codigo):
+  LIVEPIX_CLIENT_ID, LIVEPIX_CLIENT_SECRET  -> app criado no dashboard da LivePix
+  TELEGRAM_TOKEN                            -> token do @BotFather
+  TELEGRAM_CHAT_ID                          -> seu chat (se vazio, aparece no log)
+  WEBHOOK_SECRET                            -> texto aleatorio que vira parte do link
+  PUBLIC_URL                                -> opcional; o Render ja fornece RENDER_EXTERNAL_URL
+"""
+
+import html
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CLIENT_ID = os.environ.get("LIVEPIX_CLIENT_ID", "")
+CLIENT_SECRET = os.environ.get("LIVEPIX_CLIENT_SECRET", "")
+TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+SECRET = os.environ.get("WEBHOOK_SECRET", "")
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+PORT = int(os.environ.get("PORT", "10000"))
+
+API = "https://api.livepix.gg/v2"
+TOKEN_URL = "https://oauth.livepix.gg/oauth2/token"
+SCOPES = "webhooks messages:read payments:read"
+
+
+def log(*args):
+    print(time.strftime("%H:%M:%S"), *args, flush=True)
+
+
+# ---------------- HTTP simples ----------------
+
+def http(method, url, data=None, headers=None, form=False, timeout=10):
+    headers = dict(headers or {})
+    headers.setdefault("User-Agent", "livepix-telegram-aviso/1.0")  # sem isso o Cloudflare bloqueia (erro 1010)
+    headers.setdefault("Accept", "application/json")
+    body = None
+    if data is not None:
+        if form:
+            body = urllib.parse.urlencode(data).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            body = json.dumps(data).encode()
+            headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw.decode(errors="replace")}
+
+
+# ---------------- LivePix ----------------
+
+_token = {"value": None, "exp": 0}
+_token_lock = threading.Lock()
+
+
+def livepix_token():
+    with _token_lock:
+        if _token["value"] and time.time() < _token["exp"] - 60:
+            return _token["value"]
+        status, data = http("POST", TOKEN_URL, {
+            "grant_type": "client_credentials",
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+            "scope": SCOPES,
+        }, form=True)
+        if status != 200 or "access_token" not in data:
+            raise RuntimeError(f"Falha no login da LivePix ({status}): {data}")
+        _token["value"] = data["access_token"]
+        _token["exp"] = time.time() + int(data.get("expires_in", 3600))
+        return _token["value"]
+
+
+def livepix(method, path, data=None):
+    status, body = http(method, API + path, data,
+                        headers={"Authorization": "Bearer " + livepix_token()})
+    if status == 401:  # token vencido: tenta de novo uma vez
+        _token["value"] = None
+        status, body = http(method, API + path, data,
+                            headers={"Authorization": "Bearer " + livepix_token()})
+    return status, body
+
+
+def register_webhook():
+    if not PUBLIC_URL:
+        log("AVISO: sem PUBLIC_URL/RENDER_EXTERNAL_URL, webhook nao cadastrado.")
+        return
+    url = f"{PUBLIC_URL}/webhook/{SECRET}"
+    status, body = livepix("GET", "/webhooks")
+    if status != 200:
+        log(f"Erro ao listar webhooks ({status}): {body}")
+        return
+    existing = body.get("data", [])
+    if any(w.get("url") == url for w in existing):
+        log("Webhook ja cadastrado na LivePix. Tudo certo.")
+        return
+    status, body = livepix("POST", "/webhooks", {"url": url})
+    if status in (200, 201):
+        log("Webhook cadastrado na LivePix:", body)
+    else:
+        log(f"Erro ao cadastrar webhook ({status}): {body}")
+
+
+# ---------------- Telegram ----------------
+
+def telegram(text):
+    status, body = http("POST", f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", {
+        "chat_id": TG_CHAT,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    })
+    if status != 200:
+        raise RuntimeError(f"Telegram recusou ({status}): {body}")
+
+
+def show_chat_ids():
+    """Se o TELEGRAM_CHAT_ID nao foi configurado, mostra no log quem falou com o bot."""
+    status, body = http("GET", f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates")
+    chats = {}
+    for u in body.get("result", []):
+        msg = u.get("message") or u.get("channel_post") or {}
+        chat = msg.get("chat")
+        if chat:
+            chats[chat["id"]] = chat.get("first_name") or chat.get("title") or chat.get("username")
+    if chats:
+        for cid, name in chats.items():
+            log(f"CHAT ENCONTRADO -> TELEGRAM_CHAT_ID={cid}  ({name})")
+    else:
+        log("Nenhum chat encontrado. Mande um 'oi' pro seu bot no Telegram e reinicie.")
+
+
+# ---------------- Logica do aviso ----------------
+
+def money(cents, currency="BRL"):
+    value = f"{(cents or 0) / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"R$ {value}" if currency == "BRL" else f"{value} {currency}"
+
+
+_seen = {}  # referencia -> horario (evita avisar 2x o mesmo Pix)
+_seen_lock = threading.Lock()
+
+
+def already_handled(key):
+    with _seen_lock:
+        now = time.time()
+        for k in [k for k, t in _seen.items() if now - t > 86400]:
+            del _seen[k]
+        if key in _seen:
+            return True
+        _seen[key] = now
+        return False
+
+
+def forget(key):
+    with _seen_lock:
+        _seen.pop(key, None)
+
+
+def handle_event(evt):
+    res = evt.get("resource") or {}
+    rtype, rid, ref = res.get("type"), res.get("id"), res.get("reference")
+    key = ref or rid
+
+    if rtype in ("message", "payment"):
+        if already_handled(key):
+            log(f"Ja avisado ({rtype} {key}), ignorando duplicata.")
+            return
+        try:
+            info = fetch_details(rtype, rid, ref)
+        except Exception as e:  # API da LivePix fora? avisa mesmo assim, sem detalhes
+            log("Nao consegui buscar detalhes:", e)
+            info = None
+        try:
+            if info:
+                name = html.escape(info.get("username") or "Alguém")
+                text = f"💸 <b>Pix recebido!</b>\n<b>{money(info.get('amount'), info.get('currency', 'BRL'))}</b> de <b>{name}</b>"
+                if info.get("message"):
+                    text += f"\n\n💬 {html.escape(info['message'])}"
+            else:
+                text = "💸 <b>Pix recebido na LivePix!</b>\n(não consegui buscar os detalhes agora, veja no painel)"
+            telegram(text)
+            log(f"Aviso enviado ({rtype} {key}).")
+        except Exception:
+            forget(key)  # Telegram falhou: deixa a LivePix tentar de novo
+            raise
+
+    elif rtype == "subscription":
+        word = "Nova assinatura" if evt.get("event") == "new" else "Assinatura cancelada"
+        telegram(f"⭐ <b>{word}</b> na LivePix!")
+    else:
+        log("Evento ignorado:", evt)
+
+
+def fetch_details(rtype, rid, ref):
+    info = None
+    if rtype == "message":
+        st, body = livepix("GET", f"/messages/{rid}")
+        if st == 200:
+            info = body.get("data")
+    else:
+        # tenta achar a mensagem ligada a esse pagamento (nome + texto)
+        items = None
+        for attempt in range(2 if ref else 0):  # a mensagem pode chegar 1s depois
+            st, body = livepix("GET", "/messages?" + urllib.parse.urlencode({"reference": ref, "limit": 1}))
+            items = body.get("data") if st == 200 else None
+            if items:
+                break
+            if attempt == 0:
+                time.sleep(1)
+        if items:
+            info = items[0]
+        else:
+            st, body = livepix("GET", f"/payments/{rid}")
+            if st == 200:
+                info = body.get("data")
+    return info
+
+
+# ---------------- Servidor ----------------
+
+class Handler(BaseHTTPRequestHandler):
+    def _reply(self, code, text="ok"):
+        data = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_HEAD(self):  # UptimeRobot as vezes usa HEAD
+        self._reply(200)
+
+    def do_GET(self):
+        if self.path == f"/teste/{SECRET}":
+            try:
+                telegram("✅ Teste: o aviso de Pix da LivePix está funcionando!")
+                return self._reply(200, "Mensagem de teste enviada no Telegram.")
+            except Exception as e:
+                return self._reply(500, str(e))
+        self._reply(200, "ok")  # / e qualquer outro caminho: sinal de vida
+
+    def do_POST(self):
+        if self.path != f"/webhook/{SECRET}":
+            return self._reply(404, "not found")
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            evt = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._reply(400, "json invalido")
+        if CLIENT_ID and evt.get("clientId") and evt["clientId"] != CLIENT_ID:
+            log("Evento com clientId diferente, ignorado.")
+            return self._reply(200)
+        log("Evento recebido:", json.dumps(evt))
+        try:
+            handle_event(evt)
+            self._reply(200)
+        except Exception as e:
+            log("ERRO ao processar:", e)
+            self._reply(500, "erro")
+
+    def log_message(self, fmt, *args):  # silencia o log padrao (pings do UptimeRobot)
+        pass
+
+
+def startup():
+    missing = [n for n, v in [("LIVEPIX_CLIENT_ID", CLIENT_ID), ("LIVEPIX_CLIENT_SECRET", CLIENT_SECRET),
+                              ("TELEGRAM_TOKEN", TG_TOKEN), ("WEBHOOK_SECRET", SECRET)] if not v]
+    if missing:
+        log("FALTANDO variaveis:", ", ".join(missing))
+        return
+    if not TG_CHAT:
+        show_chat_ids()
+    try:
+        register_webhook()
+    except Exception as e:
+        log("ERRO no cadastro do webhook:", e)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=startup, daemon=True).start()
+    log(f"Servidor ligado na porta {PORT}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
