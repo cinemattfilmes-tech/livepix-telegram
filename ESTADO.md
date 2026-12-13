@@ -27,6 +27,7 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 ## Como funciona por dentro
 - Ao ligar, o servidor cadastra o próprio webhook na LivePix (se ainda não estiver cadastrado).
 - Não repete o aviso quando chegam juntos um evento de "pagamento" e um de "mensagem" do mesmo Pix.
+- Nunca avisa Pix com mais de 30 min, e a memória de Pix avisados não vence por tempo (bug corrigido em 13/12/2026: antes ela vencia em 24h e repetia Pix antigos).
 - Se a API da LivePix falhar, ele avisa mesmo assim ("Pix recebido, veja no painel").
 - Se o Telegram falhar, ele devolve erro e a LivePix tenta de novo (de 10 em 10 min).
 

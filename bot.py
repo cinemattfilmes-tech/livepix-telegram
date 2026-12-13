@@ -196,8 +196,9 @@ def claim(keys):
     """Marca as chaves como avisadas. Devolve False se alguma ja tinha sido avisada."""
     with _seen_lock:
         now = time.time()
-        for k in [k for k, t in _seen.items() if now - t > 86400]:
-            del _seen[k]
+        # guarda os ultimos 5000 (nao apaga por tempo: Pix antigo continua na lista da LivePix)
+        while len(_seen) > 5000:
+            del _seen[next(iter(_seen))]
         if any(k in _seen for k in keys):
             return False
         for k in keys:
@@ -264,6 +265,14 @@ def looks_like_announced_message(pay):
 
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
 GRACE = 180  # ao ligar, avisa Pix dos ultimos 3 min (caso tenha chegado com o servidor dormindo)
+MAX_AGE = 1800  # nunca avisa Pix com mais de 30 min (protecao extra contra repeticao)
+
+
+def too_old(info, now, first):
+    t = created_ts(info)
+    if t is None:
+        return False
+    return now - t > (GRACE if first else MAX_AGE)
 
 
 def list_recent(path):
@@ -299,8 +308,7 @@ def poll_loop():
                 k = keys_of(m)
                 if not k or is_seen(k):
                     continue
-                age = now - (created_ts(m) or 0)
-                if first and age > GRACE:
+                if too_old(m, now, first):
                     claim(k)  # antigo: so marca, nao avisa
                     continue
                 announce(m, k, "consulta")
@@ -315,9 +323,9 @@ def poll_loop():
                         claim(k)
                     pending.pop(pid, None)
                     continue
-                age = now - (created_ts(p) or 0)
-                if first and age > GRACE:
+                if too_old(p, now, first):
                     claim(k)
+                    pending.pop(pid, None)
                     continue
                 seen_at = pending.setdefault(pid, now)
                 if now - seen_at >= 4:  # nenhuma mensagem apareceu: Pix sem mensagem
