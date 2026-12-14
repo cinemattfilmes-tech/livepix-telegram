@@ -40,3 +40,4 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 - [x] Pix de teste real em 12/12/2026: aviso chegou na hora, sem duplicar (webhook continua não cadastrado; não precisa)
 - [ ] UptimeRobot configurado
 - [x] 14/12/2026: Pix de R$12 às 15:57 não foi avisado. O servidor estava dormindo (levou 22s pra acordar). Correção: auto-visita a cada 10 min + ao ligar avisa Pix dos últimos 15 min com "⏰ aviso atrasado"
+- [x] 14/12/2026: monitores do UptimeRobot usavam HEAD, e o Render não acordava os servidores com isso (LivePix fora 13:30–16:07, cinemattybot 15:24–16:13). Trocados para GET (livepix, cinemattybot, post-bot, animes). UptimeRobot conectado como MCP no app.
