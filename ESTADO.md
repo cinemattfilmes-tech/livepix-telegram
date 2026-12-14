@@ -9,7 +9,7 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 ## Onde fica
 - Render: workspace **LIVEPIX**, serviço `livepix-telegram`, região Virginia (mais perto do Brasil) — https://livepix-telegram.onrender.com
 - Código: `bot.py`
-- UptimeRobot: ping em `https://<url-do-render>/` a cada 5 min, pra ele não dormir
+- Ficar acordado: o próprio servidor visita `/` a cada 10 min (desde 14/12/2026). UptimeRobot em `https://livepix-telegram.onrender.com/` é reforço
 
 ## Variáveis no Render (Environment)
 | Nome | O que é |
@@ -39,3 +39,4 @@ na API da LivePix e manda tudo no Telegram na mesma hora.
 - [x] Troquei pra consulta a cada 3s, porque a LivePix devolve 429 ao cadastrar webhook (limite 10/hora). WEBHOOK_ID=manual no Render faz o servidor não tentar cadastrar. Script `registrar_webhook.py` cadastra do PC se quiser
 - [x] Pix de teste real em 12/12/2026: aviso chegou na hora, sem duplicar (webhook continua não cadastrado; não precisa)
 - [ ] UptimeRobot configurado
+- [x] 14/12/2026: Pix de R$12 às 15:57 não foi avisado. O servidor estava dormindo (levou 22s pra acordar). Correção: auto-visita a cada 10 min + ao ligar avisa Pix dos últimos 15 min com "⏰ aviso atrasado"
