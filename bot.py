@@ -244,6 +244,10 @@ def announce(info, keys, origem):
                 del _recent_msgs[:-50]
         else:
             text = "💸 <b>Pix recebido na LivePix!</b>\n(não consegui buscar os detalhes agora, veja no painel)"
+        t = created_ts(info) if info else None
+        if t is not None and time.time() - t > 90:
+            hora = time.strftime("%H:%M", time.gmtime(t - 3 * 3600))  # horario de Brasilia
+            text += f"\n\n⏰ <i>aviso atrasado: Pix das {hora}</i>"
         telegram(text)
         log(f"Aviso enviado ({origem}) {keys}")
         return True
@@ -264,7 +268,7 @@ def looks_like_announced_message(pay):
 # ---------------- Consulta a cada poucos segundos ----------------
 
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
-GRACE = 180  # ao ligar, avisa Pix dos ultimos 3 min (caso tenha chegado com o servidor dormindo)
+GRACE = 900  # ao ligar, avisa Pix dos ultimos 15 min (caso tenha chegado com o servidor dormindo)
 MAX_AGE = 1800  # nunca avisa Pix com mais de 30 min (protecao extra contra repeticao)
 
 
@@ -440,6 +444,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def keep_awake():
+    """O plano gratis do Render dorme apos 15 min sem visitas. Visita o proprio endereco a cada 10 min."""
+    if not PUBLIC_URL:
+        return
+    while True:
+        time.sleep(600)
+        try:
+            req = urllib.request.Request(PUBLIC_URL + "/", headers={"User-Agent": "livepix-telegram-aviso/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if r.status != 200:
+                    log("Auto-visita respondeu", r.status)
+        except Exception as e:
+            log("Auto-visita falhou:", e)
+
+
 def startup():
     missing = [n for n, v in [("LIVEPIX_CLIENT_ID", CLIENT_ID), ("LIVEPIX_CLIENT_SECRET", CLIENT_SECRET),
                               ("TELEGRAM_TOKEN", TG_TOKEN), ("WEBHOOK_SECRET", SECRET)] if not v]
@@ -449,6 +468,7 @@ def startup():
     if not TG_CHAT:
         threading.Thread(target=wait_for_chat, daemon=True).start()
     threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=keep_awake, daemon=True).start()
     keep_trying_webhook()
 
 
